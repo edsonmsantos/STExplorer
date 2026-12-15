@@ -63,3 +63,6 @@ desktop.ini
 # Local Claude/agent state (keep prompts shareable but not state)
 # ============================================================
 .claude/
+
+# Wails/Go build binary produced by `go build .`
+/explorer

@@ -4,13 +4,21 @@ import {
     ConnectToServer,
     ListDirectory,
     CreateDirectory,
-    DeleteFile,
+    DeleteFiles,
     DownloadFile,
+    DownloadItems,
     UploadFile,
+    UploadFolder,
     RenameFile,
     MoveFile,
     CopyFile,
     OpenFile,
+    EditFile,
+    UploadEdit,
+    StopEdit,
+    SearchFiles,
+    CancelSearch,
+    GetDiskFree,
     SaveServer,
     DeleteServer,
     SetDropTarget,
@@ -38,6 +46,9 @@ import {
     ServerIcon,
     Home,
     TerminalIcon,
+    Eye,
+    EyeOff,
+    Close,
 } from './components/Icons';
 
 const joinPath = (base, name) => (base === '/' ? `/${name}` : `${base}/${name}`);
@@ -47,6 +58,12 @@ const parentPath = (p) => {
     parts.pop();
     return '/' + parts.join('/');
 };
+const dirOf = (filePath, name) => {
+    let dir = filePath.slice(0, filePath.length - name.length);
+    if (dir.length > 1 && dir.endsWith('/')) dir = dir.slice(0, -1);
+    return dir || '/';
+};
+const isCanceled = (err) => /cancel/i.test(String(err));
 
 const formatSize = (bytes) => {
     if (bytes === 0) return '0 B';
@@ -77,18 +94,25 @@ function App() {
     // Unified state: array of {path, files, expandedName}. Flat views use a
     // single column; column view appends as the user drills in.
     const [columns, setColumns] = useState([]);
-    // focused = {colIdx, name} | null. The "selected item" for operations.
+    // focused = {colIdx, name} | null. Keyboard anchor and "open" target.
     const [focused, setFocused] = useState(null);
+    // selection = {colIdx, names: [string]} | null. May hold several items of
+    // one column (Ctrl/Shift-click, Ctrl+A). Falls back to focused when null.
+    const [selection, setSelection] = useState(null);
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState(null);
     const [contextMenu, setContextMenu] = useState(null);
     const [serverMenu, setServerMenu] = useState(null);
-    const [clipboard, setClipboard] = useState(null);
+    const [clipboard, setClipboard] = useState(null); // {action, colIdx, paths, names}
     const [sortBy, setSortBy] = useState('name');
     const [sortDir, setSortDir] = useState('asc');
     const [query, setQuery] = useState('');
     const [view, setView] = useState('columns');
     const [dragOver, setDragOver] = useState(false);
+    const [hideHidden, setHideHidden] = useState(() => localStorage.getItem('hideHidden') === '1');
+    const [diskFree, setDiskFree] = useState(null);
+    const [search, setSearch] = useState(null); // {id, query, results, done, canceled, error}
+    const [editSessions, setEditSessions] = useState([]); // [{editId, name, dirty, saving}]
     const fileAreaRef = useRef(null);
 
     // Terminal tabs
@@ -112,6 +136,30 @@ function App() {
         return joinPath(focusedColumn.path, focused.name);
     }, [focused, focusedColumn]);
 
+    // The selection the batch operations act on: explicit selection if any,
+    // otherwise the focused item.
+    const activeSelection = useMemo(() => {
+        if (selection && selection.names.length > 0) return selection;
+        if (focused) return { colIdx: focused.colIdx, names: [focused.name] };
+        return null;
+    }, [selection, focused]);
+
+    const selectedFiles = useMemo(() => {
+        if (!activeSelection) return [];
+        const col = columns[activeSelection.colIdx];
+        if (!col) return [];
+        return activeSelection.names
+            .map((n) => col.files.find((f) => f.name === n))
+            .filter(Boolean);
+    }, [activeSelection, columns]);
+
+    const selectedPaths = useMemo(() => {
+        if (selectedFiles.length === 0 || !activeSelection) return [];
+        const base = columns[activeSelection.colIdx]?.path;
+        if (base == null) return [];
+        return selectedFiles.map((f) => joinPath(base, f.name));
+    }, [selectedFiles, activeSelection, columns]);
+
     // ---------- sorting / filtering ----------
     const sortFiles = useCallback((arr) => {
         const cmp = SORT_KEYS[sortBy] || SORT_KEYS.name;
@@ -122,24 +170,24 @@ function App() {
         });
     }, [sortBy, sortDir]);
 
-    const visibleFiles = useMemo(() => {
-        if (!deepestColumn) return [];
-        const filtered = query
-            ? deepestColumn.files.filter((f) => f.name.toLowerCase().includes(query.toLowerCase()))
-            : deepestColumn.files;
-        return sortFiles(filtered);
-    }, [deepestColumn, query, sortFiles]);
+    const visibleFilesOf = useCallback((colIdx) => {
+        const col = columns[colIdx];
+        if (!col) return [];
+        const q = colIdx === columns.length - 1 ? query : '';
+        let files = col.files;
+        if (q) files = files.filter((f) => f.name.toLowerCase().includes(q.toLowerCase()));
+        if (hideHidden) files = files.filter((f) => !f.name.startsWith('.'));
+        return sortFiles(files);
+    }, [columns, query, sortFiles, hideHidden]);
+
+    const visibleFiles = useMemo(
+        () => visibleFilesOf(columns.length - 1),
+        [visibleFilesOf, columns.length]
+    );
 
     const renderedColumns = useMemo(() => {
-        return columns.map((c, i) => ({
-            ...c,
-            files: sortFiles(
-                i === columns.length - 1 && query
-                    ? c.files.filter((f) => f.name.toLowerCase().includes(query.toLowerCase()))
-                    : c.files
-            ),
-        }));
-    }, [columns, sortFiles, query]);
+        return columns.map((c, i) => ({ ...c, files: visibleFilesOf(i) }));
+    }, [columns, visibleFilesOf]);
 
     const breadcrumbs = useMemo(() => {
         if (!currentPath) return [];
@@ -191,29 +239,70 @@ function App() {
 
     useEffect(() => {
         const refresh = () => refreshDeepest();
-        const onErr = (msg) => setError('Upload from drop failed: ' + msg);
+        const onErr = (msg) => {
+            if (!isCanceled(msg)) setError('Upload from drop failed: ' + msg);
+        };
         const onSafeMode = (serverId) => {
             loadServers();
             if (currentServer?.id === serverId) {
                 setError(
-                    "The server killed the connection — it doesn't support large SFTP packets. " +
-                    "Switched this server to safe mode automatically. Click it in the sidebar to reconnect."
+                    "The server doesn't support large SFTP packets — this server was switched to " +
+                    'safe mode and the app will reconnect automatically.'
                 );
-                setCurrentServer(null);
-                setColumns([]);
-                setFocused(null);
+            }
+        };
+        const onDisconnected = (serverId) => {
+            if (currentServer?.id === serverId) {
+                setError('Connection lost — the app will reconnect automatically on your next action.');
             }
         };
         EventsOn('drop:done', refresh);
         EventsOn('drop:error', onErr);
         EventsOn('server:highThroughputDisabled', onSafeMode);
+        EventsOn('server:disconnected', onDisconnected);
         return () => {
             EventsOff('drop:done');
             EventsOff('drop:error');
             EventsOff('server:highThroughputDisabled');
+            EventsOff('server:disconnected');
         };
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [currentServer, columns]);
+
+    // Recursive search results stream in from the backend.
+    useEffect(() => {
+        const onResult = (id, results) =>
+            setSearch((s) => (s && s.id === id ? { ...s, results: [...s.results, ...results] } : s));
+        const onDone = (id, canceled, hadError) =>
+            setSearch((s) => (s && s.id === id ? { ...s, done: true, canceled, error: !!hadError } : s));
+        EventsOn('search:result', onResult);
+        EventsOn('search:done', onDone);
+        return () => {
+            EventsOff('search:result');
+            EventsOff('search:done');
+        };
+    }, []);
+
+    // Remote edit watcher notifications.
+    useEffect(() => {
+        const onChanged = (editId) =>
+            setEditSessions((prev) => prev.map((e) => (e.editId === editId ? { ...e, dirty: true } : e)));
+        EventsOn('edit:changed', onChanged);
+        return () => EventsOff('edit:changed');
+    }, []);
+
+    // Free space on the server's filesystem (hidden when unsupported).
+    useEffect(() => {
+        let cancelled = false;
+        if (!currentServer || !currentPath) {
+            setDiskFree(null);
+            return;
+        }
+        GetDiskFree(currentServer.id, currentPath)
+            .then((df) => { if (!cancelled) setDiskFree(df ? df.free : null); })
+            .catch(() => { if (!cancelled) setDiskFree(null); });
+        return () => { cancelled = true; };
+    }, [currentServer, currentPath, columns]);
 
     useEffect(() => {
         const el = fileAreaRef.current;
@@ -226,16 +315,17 @@ function App() {
     }, []);
 
     // ---------- loading / refresh ----------
-    const loadRoot = useCallback(async (serverId, dirPath) => {
+    const loadRoot = useCallback(async (serverId, dirPath, focusName = null) => {
         // Show a loading placeholder immediately so the UI never feels frozen.
         setColumns([{ path: dirPath, files: [], expandedName: null, loading: true }]);
-        setFocused(null);
         try {
             const result = await ListDirectory(serverId, dirPath);
             setColumns((prev) => {
                 if (prev[0]?.path !== dirPath) return prev; // user navigated elsewhere
                 return [{ path: dirPath, files: result || [], expandedName: null, loading: false }];
             });
+            setFocused(focusName ? { colIdx: 0, name: focusName } : null);
+            setSelection(focusName ? { colIdx: 0, names: [focusName] } : null);
             setError(null);
         } catch (err) {
             setError('Failed to list directory: ' + err);
@@ -267,7 +357,7 @@ function App() {
                 }
             }
         } catch (err) {
-            setError('Failed to refresh: ' + err);
+            if (!isCanceled(err)) setError('Failed to refresh: ' + err);
         }
     }, [currentServer, columns, focused]);
 
@@ -286,9 +376,49 @@ function App() {
         }
     };
 
-    // Single click: focus item. In columns view, also expand folders.
-    const handleSelect = useCallback(async (colIdx, file) => {
+    // Single click: focus item. Ctrl-click toggles selection, Shift-click
+    // selects the range from the focused anchor. In columns view, plain
+    // clicks also expand folders.
+    const handleSelect = useCallback(async (colIdx, file, e) => {
+        const toggle = e && (e.ctrlKey || e.metaKey) && !e.shiftKey;
+        const addRange = e && e.shiftKey;
+
         setFocused({ colIdx, name: file.name });
+
+        if (toggle || addRange) {
+            setSelection((prev) => {
+                const base =
+                    prev && prev.colIdx === colIdx
+                        ? prev.names
+                        : focused && focused.colIdx === colIdx
+                            ? [focused.name]
+                            : [];
+                let names;
+                if (addRange && focused && focused.colIdx === colIdx) {
+                    const list = visibleFilesOf(colIdx);
+                    const i1 = list.findIndex((f) => f.name === focused.name);
+                    const i2 = list.findIndex((f) => f.name === file.name);
+                    if (i1 >= 0 && i2 >= 0) {
+                        const [a, b] = i1 < i2 ? [i1, i2] : [i2, i1];
+                        names = list.slice(a, b + 1).map((f) => f.name);
+                    } else {
+                        names = Array.from(new Set([...base, file.name]));
+                    }
+                } else {
+                    const set = new Set(base);
+                    if (set.has(file.name)) {
+                        set.delete(file.name);
+                    } else {
+                        set.add(file.name);
+                    }
+                    names = Array.from(set);
+                }
+                return { colIdx, names };
+            });
+            return;
+        }
+
+        setSelection({ colIdx, names: [file.name] });
 
         if (view === 'columns' && file.isDir) {
             const childPath = joinPath(columns[colIdx].path, file.name);
@@ -322,7 +452,7 @@ function App() {
                 return next;
             });
         }
-    }, [view, columns, currentServer]);
+    }, [view, columns, currentServer, focused, visibleFilesOf]);
 
     const handleActivate = useCallback(async (colIdx, file) => {
         if (file.isDir) {
@@ -350,6 +480,7 @@ function App() {
                 return trimmed;
             });
             setFocused(null);
+            setSelection(null);
             return;
         }
         if (currentPath && currentPath !== '/') {
@@ -357,7 +488,7 @@ function App() {
         }
     }, [view, columns, currentServer, currentPath, loadRoot]);
 
-    const goToBreadcrumb = useCallback(async (targetPath) => {
+    const goToBreadcrumb = useCallback(async (targetPath, focusName = null) => {
         if (!currentServer) return;
         if (view === 'columns') {
             const idx = columns.findIndex((c) => c.path === targetPath);
@@ -367,11 +498,12 @@ function App() {
                     trimmed[idx] = { ...trimmed[idx], expandedName: null };
                     return trimmed;
                 });
-                setFocused(null);
+                setFocused(focusName ? { colIdx: idx, name: focusName } : null);
+                setSelection(focusName ? { colIdx: idx, names: [focusName] } : null);
                 return;
             }
         }
-        await loadRoot(currentServer.id, targetPath);
+        await loadRoot(currentServer.id, targetPath, focusName);
     }, [view, columns, currentServer, loadRoot]);
 
     const handleViewChange = (newView) => {
@@ -382,6 +514,9 @@ function App() {
             setFocused(
                 focused && focused.colIdx === columns.length - 1 ? { colIdx: 0, name: focused.name } : null
             );
+            setSelection(
+                selection && selection.colIdx === columns.length - 1 ? { colIdx: 0, names: selection.names } : null
+            );
         }
         setView(newView);
     };
@@ -390,8 +525,17 @@ function App() {
         e.preventDefault();
         e.stopPropagation();
         if (file) {
-            handleSelect(colIdx, file);
-            setContextMenu({ x: e.clientX, y: e.clientY, file });
+            // Right-clicking an item outside the current selection selects it
+            // (Finder behavior); within a multi-selection the menu applies to
+            // the whole selection.
+            const inSelection =
+                activeSelection &&
+                activeSelection.colIdx === colIdx &&
+                activeSelection.names.includes(file.name);
+            if (!inSelection) {
+                handleSelect(colIdx, file);
+            }
+            setContextMenu({ x: e.clientX, y: e.clientY, file, colIdx });
         } else {
             // Empty area within a column or flat view: collapse below and clear focus.
             if (typeof colIdx === 'number') {
@@ -402,7 +546,8 @@ function App() {
                 });
             }
             setFocused(null);
-            setContextMenu({ x: e.clientX, y: e.clientY, file: null });
+            setSelection(null);
+            setContextMenu({ x: e.clientX, y: e.clientY, file: null, colIdx });
         }
     };
 
@@ -418,21 +563,27 @@ function App() {
     };
 
     const handleDelete = useCallback(async () => {
-        if (!currentSelected || !currentSelectedPath) return;
+        if (selectedFiles.length === 0 || !currentServer) return;
+        const label =
+            selectedFiles.length === 1
+                ? `${selectedFiles[0].name}${selectedFiles[0].isDir ? ' (and everything inside)' : ''}`
+                : `${selectedFiles.length} items`;
         const ok = await confirm({
             title: 'Delete?',
-            message: `${currentSelected.name}${currentSelected.isDir ? ' (and everything inside)' : ''} will be permanently removed.`,
+            message: `${label} will be permanently removed.`,
             confirmLabel: 'Delete',
             danger: true,
         });
         if (!ok) return;
         try {
-            await DeleteFile(currentServer.id, currentSelectedPath);
+            await DeleteFiles(currentServer.id, selectedPaths);
+            setFocused(null);
+            setSelection(null);
             await refreshDeepest();
         } catch (err) {
             setError('Failed to delete: ' + err);
         }
-    }, [currentSelected, currentSelectedPath, currentServer, confirm, refreshDeepest]);
+    }, [selectedFiles, selectedPaths, currentServer, confirm, refreshDeepest]);
 
     const handleRename = useCallback(async () => {
         if (!currentSelected || !focusedColumn) return;
@@ -449,6 +600,7 @@ function App() {
                 joinPath(focusedColumn.path, newName)
             );
             setFocused(null);
+            setSelection(null);
             await refreshDeepest();
         } catch (err) {
             setError('Failed to rename: ' + err);
@@ -456,14 +608,14 @@ function App() {
     }, [currentSelected, focusedColumn, currentServer, prompt, refreshDeepest]);
 
     const handleCut = useCallback(() => {
-        if (!currentSelected || !currentSelectedPath) return;
-        setClipboard({ file: currentSelected, action: 'cut', sourcePath: currentSelectedPath });
-    }, [currentSelected, currentSelectedPath]);
+        if (selectedFiles.length === 0 || !activeSelection) return;
+        setClipboard({ action: 'cut', colIdx: activeSelection.colIdx, paths: selectedPaths, names: selectedFiles.map((f) => f.name) });
+    }, [selectedFiles, selectedPaths, activeSelection]);
 
     const handleCopy = useCallback(() => {
-        if (!currentSelected || !currentSelectedPath) return;
-        setClipboard({ file: currentSelected, action: 'copy', sourcePath: currentSelectedPath });
-    }, [currentSelected, currentSelectedPath]);
+        if (selectedFiles.length === 0 || !activeSelection) return;
+        setClipboard({ action: 'copy', colIdx: activeSelection.colIdx, paths: selectedPaths, names: selectedFiles.map((f) => f.name) });
+    }, [selectedFiles, selectedPaths, activeSelection]);
 
     const pasteFromSystem = useCallback(async () => {
         if (!currentServer) return false;
@@ -474,7 +626,7 @@ function App() {
                 return true;
             }
         } catch (err) {
-            setError('Paste failed: ' + err);
+            if (!isCanceled(err)) setError('Paste failed: ' + err);
             return true;
         }
         return false;
@@ -483,42 +635,59 @@ function App() {
     const handlePaste = useCallback(async () => {
         if (!currentServer) return;
         if (clipboard) {
-            try {
-                const destName = clipboard.file.name;
-                const dest = joinPath(currentPath, destName);
-                if (clipboard.action === 'cut') {
-                    if (dest === clipboard.sourcePath) return;
-                    await MoveFile(currentServer.id, clipboard.sourcePath, dest);
-                    setClipboard(null);
-                } else {
-                    let finalDest = dest;
-                    if (dest === clipboard.sourcePath) {
-                        const dot = destName.lastIndexOf('.');
-                        finalDest =
-                            dot > 0
-                                ? joinPath(currentPath, `${destName.slice(0, dot)} (copy)${destName.slice(dot)}`)
-                                : joinPath(currentPath, `${destName} (copy)`);
-                    }
-                    await CopyFile(currentServer.id, clipboard.sourcePath, finalDest);
-                }
-                await refreshDeepest();
-                return;
-            } catch (err) {
-                setError('Paste failed: ' + err);
+            const srcBase = columns[clipboard.colIdx]?.path;
+            if (srcBase == null) {
+                setClipboard(null);
                 return;
             }
+            const failures = [];
+            for (let i = 0; i < clipboard.paths.length; i++) {
+                const src = clipboard.paths[i];
+                const name = clipboard.names[i];
+                const dest = joinPath(currentPath, name);
+                try {
+                    if (clipboard.action === 'cut') {
+                        if (dest === src) continue;
+                        await MoveFile(currentServer.id, src, dest);
+                    } else {
+                        let finalDest = dest;
+                        if (dest === src) {
+                            const dot = name.lastIndexOf('.');
+                            finalDest =
+                                dot > 0
+                                    ? joinPath(currentPath, `${name.slice(0, dot)} (copy)${name.slice(dot)}`)
+                                    : joinPath(currentPath, `${name} (copy)`);
+                        }
+                        await CopyFile(currentServer.id, src, finalDest);
+                    }
+                } catch (err) {
+                    if (!isCanceled(err)) failures.push(`${name}: ${err}`);
+                }
+            }
+            if (clipboard.action === 'cut' && failures.length === 0) {
+                setClipboard(null);
+            }
+            if (failures.length > 0) {
+                setError('Paste failed: ' + failures.join('; '));
+            }
+            await refreshDeepest();
+            return;
         }
         await pasteFromSystem();
-    }, [clipboard, currentServer, currentPath, refreshDeepest, pasteFromSystem]);
+    }, [clipboard, columns, currentServer, currentPath, refreshDeepest, pasteFromSystem]);
 
     const handleDownload = useCallback(async () => {
-        if (!currentSelected || currentSelected.isDir || !currentSelectedPath) return;
+        if (selectedFiles.length === 0 || !currentServer) return;
         try {
-            await DownloadFile(currentServer.id, currentSelectedPath, currentSelected.name);
+            if (selectedFiles.length === 1 && !selectedFiles[0].isDir) {
+                await DownloadFile(currentServer.id, selectedPaths[0], selectedFiles[0].name);
+            } else {
+                await DownloadItems(currentServer.id, selectedPaths);
+            }
         } catch (err) {
-            setError('Download failed: ' + err);
+            if (!isCanceled(err)) setError('Download failed: ' + err);
         }
-    }, [currentSelected, currentSelectedPath, currentServer]);
+    }, [selectedFiles, selectedPaths, currentServer]);
 
     const handleUpload = useCallback(async () => {
         if (!currentServer) return;
@@ -526,9 +695,81 @@ function App() {
             await UploadFile(currentServer.id, currentPath);
             await refreshDeepest();
         } catch (err) {
-            setError('Upload failed: ' + err);
+            if (!isCanceled(err)) setError('Upload failed: ' + err);
         }
     }, [currentServer, currentPath, refreshDeepest]);
+
+    const handleUploadFolder = useCallback(async () => {
+        if (!currentServer) return;
+        try {
+            await UploadFolder(currentServer.id, currentPath);
+            await refreshDeepest();
+        } catch (err) {
+            if (!isCanceled(err)) setError('Folder upload failed: ' + err);
+        }
+    }, [currentServer, currentPath, refreshDeepest]);
+
+    // ---------- remote editing ----------
+    const handleEdit = useCallback(async () => {
+        if (!currentSelected || currentSelected.isDir || !currentSelectedPath || !currentServer) return;
+        try {
+            const res = await EditFile(currentServer.id, currentSelectedPath);
+            setEditSessions((prev) =>
+                prev.some((e) => e.editId === res.editId)
+                    ? prev
+                    : [...prev, { editId: res.editId, name: res.fileName, dirty: false, saving: false }]
+            );
+        } catch (err) {
+            if (!isCanceled(err)) setError('Failed to open editor: ' + err);
+        }
+    }, [currentSelected, currentSelectedPath, currentServer]);
+
+    const handleEditSave = useCallback(async (editId) => {
+        setEditSessions((prev) => prev.map((e) => (e.editId === editId ? { ...e, saving: true } : e)));
+        try {
+            await UploadEdit(editId);
+            setEditSessions((prev) => prev.map((e) => (e.editId === editId ? { ...e, dirty: false, saving: false } : e)));
+            await refreshDeepest();
+        } catch (err) {
+            setEditSessions((prev) => prev.map((e) => (e.editId === editId ? { ...e, saving: false } : e)));
+            if (!isCanceled(err)) setError('Failed to save to server: ' + err);
+        }
+    }, [refreshDeepest]);
+
+    const handleEditStop = useCallback(async (editId) => {
+        try {
+            await StopEdit(editId);
+        } catch (_) {}
+        setEditSessions((prev) => prev.filter((e) => e.editId !== editId));
+    }, []);
+
+    // ---------- recursive search ----------
+    const startSearch = useCallback(async () => {
+        if (!currentServer || !query.trim()) return;
+        // Cancel any in-flight search before starting a new one.
+        setSearch((s) => {
+            if (s && !s.done) CancelSearch(s.id).catch(() => {});
+            return s;
+        });
+        try {
+            const id = await SearchFiles(currentServer.id, currentPath || '/', query.trim());
+            setSearch({ id, query: query.trim(), results: [], done: false, canceled: false, error: false });
+        } catch (err) {
+            setError('Search failed: ' + err);
+        }
+    }, [currentServer, currentPath, query]);
+
+    const closeSearch = useCallback(() => {
+        setSearch((s) => {
+            if (s && !s.done) CancelSearch(s.id).catch(() => {});
+            return null;
+        });
+    }, []);
+
+    const openSearchResult = useCallback(async (r) => {
+        closeSearch();
+        await goToBreadcrumb(dirOf(r.path, r.name), r.name);
+    }, [goToBreadcrumb, closeSearch]);
 
     const openServerForm = useCallback(async (initial) => {
         await custom(({ resolve }) => (
@@ -598,6 +839,7 @@ function App() {
                 setCurrentServer(null);
                 setColumns([]);
                 setFocused(null);
+                setSelection(null);
             }
             await loadServers();
         } catch (err) {
@@ -605,12 +847,48 @@ function App() {
         }
     }, [confirm, currentServer, loadServers]);
 
+    // ---------- keyboard ----------
+    const moveFocus = useCallback((delta) => {
+        const colIdx = focused?.colIdx ?? columns.length - 1;
+        if (colIdx < 0 || !columns[colIdx]) return;
+        const list = visibleFilesOf(colIdx);
+        if (list.length === 0) return;
+        const idx = focused ? list.findIndex((f) => f.name === focused.name) : -1;
+        const next = idx < 0
+            ? delta > 0 ? 0 : list.length - 1
+            : Math.max(0, Math.min(list.length - 1, idx + delta));
+        handleSelect(colIdx, list[next]);
+    }, [focused, columns, visibleFilesOf, handleSelect]);
+
+    const toggleHidden = useCallback(() => {
+        setHideHidden((v) => {
+            localStorage.setItem('hideHidden', v ? '0' : '1');
+            return !v;
+        });
+    }, []);
+
     // Keyboard shortcuts
     useEffect(() => {
         const onKey = (e) => {
             const tag = (e.target?.tagName || '').toLowerCase();
             if (tag === 'input' || tag === 'textarea') return;
-            if (!currentServer) return;
+
+            if (e.key === 'Escape') {
+                if (search) { closeSearch(); }
+                else if (query) { setQuery(''); }
+                else { setSelection(null); setFocused(null); }
+                return;
+            }
+            if (!currentServer || search) return;
+
+            if (e.key === 'ArrowDown') { e.preventDefault(); moveFocus(1); return; }
+            if (e.key === 'ArrowUp') { e.preventDefault(); moveFocus(-1); return; }
+            if (e.key === 'ArrowRight' && view === 'columns' && currentSelected?.isDir) {
+                e.preventDefault();
+                handleActivate(focused.colIdx, currentSelected);
+                return;
+            }
+            if (e.key === 'ArrowLeft' && view === 'columns') { e.preventDefault(); goBack(); return; }
 
             if (e.key === 'Backspace') { e.preventDefault(); goBack(); return; }
             if (e.key === 'F2') { e.preventDefault(); handleRename(); return; }
@@ -621,13 +899,19 @@ function App() {
                 return;
             }
             const k = e.key.toLowerCase();
+            if ((e.ctrlKey || e.metaKey) && k === 'a') {
+                e.preventDefault();
+                const c = focused?.colIdx ?? columns.length - 1;
+                setSelection({ colIdx: c, names: visibleFilesOf(c).map((f) => f.name) });
+                return;
+            }
             if ((e.ctrlKey || e.metaKey) && k === 'c') { e.preventDefault(); handleCopy(); return; }
             if ((e.ctrlKey || e.metaKey) && k === 'x') { e.preventDefault(); handleCut(); return; }
             if ((e.ctrlKey || e.metaKey) && k === 'v') { e.preventDefault(); handlePaste(); return; }
         };
         window.addEventListener('keydown', onKey);
         return () => window.removeEventListener('keydown', onKey);
-    }, [currentServer, currentSelected, focused, goBack, handleRename, handleDelete, handleCopy, handleCut, handlePaste, handleActivate]);
+    }, [currentServer, currentSelected, focused, view, search, query, columns, goBack, moveFocus, handleRename, handleDelete, handleCopy, handleCut, handlePaste, handleActivate, closeSearch, visibleFilesOf]);
 
     const onSortHeaderChange = (field) => {
         if (sortBy === field) {
@@ -637,6 +921,10 @@ function App() {
             setSortDir('asc');
         }
     };
+
+    const selectionActiveColIdx = activeSelection?.colIdx ?? -1;
+    const selectionNames = activeSelection?.names || [];
+    const cutPaths = clipboard?.action === 'cut' ? clipboard : null;
 
     return (
         <div className="flex h-screen bg-mac-chrome text-mac-text">
@@ -706,10 +994,13 @@ function App() {
                     <ToolButton onClick={handleCreateFolder} disabled={!currentServer} title="New folder">
                         <FolderPlus size={15} />
                     </ToolButton>
-                    <ToolButton onClick={handlePaste} disabled={!currentServer && !clipboard} title="Paste (Ctrl+V)">
+                    <ToolButton onClick={handlePaste} disabled={!currentServer} title="Paste (Ctrl+V)">
                         <Clipboard size={15} />
                     </ToolButton>
                     <Separator />
+                    <ToolButton onClick={toggleHidden} disabled={!currentServer} title={hideHidden ? 'Show hidden files' : 'Hide hidden files'}>
+                        {hideHidden ? <EyeOff size={15} /> : <Eye size={15} />}
+                    </ToolButton>
 
                     {/* View segmented control: Icons / List / Columns */}
                     <div className="flex items-center bg-mac-chromeAlt rounded-md overflow-hidden">
@@ -732,14 +1023,25 @@ function App() {
                             type="text"
                             value={query}
                             onChange={(e) => setQuery(e.target.value)}
-                            placeholder="Search"
+                            onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    startSearch();
+                                } else if (e.key === 'Escape') {
+                                    e.stopPropagation();
+                                    setQuery('');
+                                    closeSearch();
+                                }
+                            }}
+                            placeholder="Search (Enter = recursive)"
+                            title="Type to filter this folder; press Enter to search the whole tree"
                             className="ml-1 flex-1 text-[12px] bg-transparent placeholder:text-mac-textMuted"
                         />
                     </div>
                 </div>
 
                 {/* Path bar */}
-                {currentServer && (
+                {currentServer && !search && (
                     <div className="h-7 px-3 flex items-center gap-1 bg-mac-chrome border-t border-mac-divider text-[11px] text-mac-textSoft">
                         {breadcrumbs.map((c, i) => (
                             <React.Fragment key={c.path}>
@@ -760,11 +1062,11 @@ function App() {
                 <div
                     ref={fileAreaRef}
                     className={`flex-1 relative transition-colors ${
-                        view === 'columns' ? 'overflow-hidden' : 'overflow-y-auto'
-                    } ${view === 'icons' ? 'p-5' : 'p-0'} ${
+                        view === 'columns' && !search ? 'overflow-hidden' : 'overflow-y-auto'
+                    } ${view === 'icons' && !search ? 'p-5' : 'p-0'} ${
                         dragOver ? 'bg-blue-50 ring-2 ring-mac-accent ring-inset' : ''
                     }`}
-                    onContextMenu={(e) => view !== 'columns' && handleContextMenu(e, columns.length - 1, null)}
+                    onContextMenu={(e) => view !== 'columns' && !search && handleContextMenu(e, columns.length - 1, null)}
                     onClick={() => view !== 'columns' && setFocused(null)}
                 >
                     {dragOver && (
@@ -774,7 +1076,9 @@ function App() {
                             </div>
                         </div>
                     )}
-                    {error ? (
+                    {search ? (
+                        <SearchResults search={search} onOpen={openSearchResult} onClose={closeSearch} />
+                    ) : error ? (
                         <div className="m-4 p-3 text-red-600 bg-red-50 rounded-lg border border-red-100 text-[12px] whitespace-pre-wrap">{error}</div>
                     ) : !currentServer ? (
                         <div className="flex items-center justify-center h-full text-mac-textMuted text-[12px] italic">
@@ -789,6 +1093,9 @@ function App() {
                         <FileColumns
                             columns={renderedColumns}
                             focused={focused}
+                            selectionColIdx={selectionActiveColIdx}
+                            selectionNames={selectionNames}
+                            cut={cutPaths}
                             onSelect={handleSelect}
                             onActivate={handleActivate}
                             onItemContextMenu={(e, idx, file) => handleContextMenu(e, idx, file)}
@@ -807,13 +1114,18 @@ function App() {
                         <div className="grid grid-cols-4 sm:grid-cols-6 md:grid-cols-7 lg:grid-cols-8 xl:grid-cols-10 gap-x-2 gap-y-5">
                             {visibleFiles.map((file) => {
                                 const fullPath = joinPath(currentPath, file.name);
-                                const selected = currentSelectedPath === fullPath;
-                                const cut = clipboard?.action === 'cut' && clipboard.sourcePath === fullPath;
+                                const selected =
+                                    selectionActiveColIdx === columns.length - 1 &&
+                                    selectionNames.includes(file.name);
+                                const cut =
+                                    cutPaths &&
+                                    cutPaths.colIdx === columns.length - 1 &&
+                                    cutPaths.names.includes(file.name);
                                 return (
                                     <div
                                         key={file.name}
                                         onDoubleClick={() => handleActivate(columns.length - 1, file)}
-                                        onClick={(e) => { e.stopPropagation(); handleSelect(columns.length - 1, file); }}
+                                        onClick={(e) => { e.stopPropagation(); handleSelect(columns.length - 1, file, e); }}
                                         onContextMenu={(e) => handleContextMenu(e, columns.length - 1, file)}
                                         title={`${file.name}\n${file.isDir ? 'Folder' : formatSize(file.size)}\n${formatDate(file.time)}`}
                                         className={`flex flex-col items-center p-1.5 rounded-md cursor-default ${cut ? 'opacity-50' : ''}`}
@@ -835,11 +1147,11 @@ function App() {
                     ) : (
                         <FileList
                             files={visibleFiles}
-                            selectedFile={currentSelected}
-                            onSelect={(file) => handleSelect(columns.length - 1, file)}
+                            selectedNames={selectionActiveColIdx === columns.length - 1 ? selectionNames : []}
+                            cutNames={cutPaths && cutPaths.colIdx === columns.length - 1 ? cutPaths.names : null}
+                            onSelect={(file, e) => handleSelect(columns.length - 1, file, e)}
                             onActivate={(file) => handleActivate(columns.length - 1, file)}
                             onContextMenu={(e, file) => handleContextMenu(e, columns.length - 1, file)}
-                            cutPath={clipboard?.action === 'cut' ? clipboard.file.name : null}
                             sortBy={sortBy}
                             sortDir={sortDir}
                             onSortChange={onSortHeaderChange}
@@ -861,13 +1173,18 @@ function App() {
                 )}
 
                 {/* Status bar */}
-                {currentServer && (
+                {currentServer && !search && (
                     <div className="h-6 px-1 flex items-center justify-between bg-mac-chrome border-t border-mac-divider text-[11px] text-mac-textSoft">
                         <div className="flex items-center gap-1 pl-2">
                             <span>
                                 {(deepestColumn?.files.length || 0)} item{deepestColumn?.files.length === 1 ? '' : 's'}
                                 {query ? ` (showing ${visibleFiles.length})` : ''}
                             </span>
+                            {diskFree != null && (
+                                <span className="pl-2" title="Free space on this filesystem">
+                                    · {formatSize(diskFree)} free
+                                </span>
+                            )}
                         </div>
                         <div className="flex items-center gap-2">
                             {currentSelected && (
@@ -899,18 +1216,25 @@ function App() {
                     <ContextMenu x={contextMenu.x} y={contextMenu.y} side="left">
                         {contextMenu.file ? (
                             <>
-                                <MenuItem onClick={() => { handleRename(); setContextMenu(null); }} hint="F2">Rename</MenuItem>
+                                {selectionNames.length <= 1 && (
+                                    <MenuItem onClick={() => { handleRename(); setContextMenu(null); }} hint="F2">Rename</MenuItem>
+                                )}
                                 <MenuItem onClick={() => { handleCut(); setContextMenu(null); }} hint="Ctrl+X">Cut</MenuItem>
                                 <MenuItem onClick={() => { handleCopy(); setContextMenu(null); }} hint="Ctrl+C">Copy</MenuItem>
                                 <Divider />
-                                {!contextMenu.file.isDir && (
-                                    <MenuItem onClick={() => { handleDownload(); setContextMenu(null); }}>Download…</MenuItem>
+                                {selectionNames.length <= 1 && !contextMenu.file.isDir && (
+                                    <MenuItem onClick={() => { handleEdit(); setContextMenu(null); }}>Edit</MenuItem>
                                 )}
-                                <MenuItem onClick={() => { handleDelete(); setContextMenu(null); }} hint="Del" danger>Move to Trash</MenuItem>
+                                <MenuItem onClick={() => { handleDownload(); setContextMenu(null); }}>Download…</MenuItem>
+                                <Divider />
+                                <MenuItem onClick={() => { handleDelete(); setContextMenu(null); }} hint="Del" danger>
+                                    Delete{selectionNames.length > 1 ? ` (${selectionNames.length})` : ''}
+                                </MenuItem>
                             </>
                         ) : (
                             <>
                                 <MenuItem onClick={() => { handleUpload(); setContextMenu(null); }} bold>Upload File…</MenuItem>
+                                <MenuItem onClick={() => { handleUploadFolder(); setContextMenu(null); }}>Upload Folder…</MenuItem>
                                 <MenuItem onClick={() => { handleCreateFolder(); setContextMenu(null); }}>New Folder</MenuItem>
                                 <Divider />
                                 <MenuItem onClick={() => { handlePaste(); setContextMenu(null); }} hint="Ctrl+V">Paste</MenuItem>
@@ -930,7 +1254,91 @@ function App() {
                     </ContextMenu>
                 )}
 
+                {/* Remote edit sessions */}
+                {editSessions.map((e) => (
+                    <EditToast
+                        key={e.editId}
+                        edit={e}
+                        onSave={() => handleEditSave(e.editId)}
+                        onStop={() => handleEditStop(e.editId)}
+                    />
+                ))}
+
                 <TransferPanel />
+            </div>
+        </div>
+    );
+}
+
+function SearchResults({ search, onOpen, onClose }) {
+    return (
+        <div className="absolute inset-0 flex flex-col bg-white">
+            <div className="h-9 px-3 flex items-center justify-between border-b border-mac-divider bg-mac-chromeAlt shrink-0">
+                <span className="text-[12px] text-mac-textSoft truncate">
+                    {search.done
+                        ? search.canceled
+                            ? `Search canceled — ${search.results.length} result${search.results.length === 1 ? '' : 's'} for “${search.query}”`
+                            : search.error
+                                ? `Search stopped by a server error — showing ${search.results.length} result${search.results.length === 1 ? '' : 's'}`
+                                : `${search.results.length} result${search.results.length === 1 ? '' : 's'} for “${search.query}”`
+                        : `Searching for “${search.query}”… (${search.results.length} found)`}
+                </span>
+                <button
+                    onClick={onClose}
+                    className="text-mac-textSoft hover:text-mac-text hover:bg-mac-hover rounded p-1"
+                    title="Close search (Esc)"
+                >
+                    <Close size={13} />
+                </button>
+            </div>
+            <div className="flex-1 overflow-y-auto text-[12px] text-mac-text">
+                {search.results.map((r) => (
+                    <div
+                        key={r.path}
+                        onClick={() => onOpen(r)}
+                        className="flex items-center gap-2 px-3 py-1 hover:bg-mac-hover cursor-default"
+                    >
+                        {r.isDir ? <FolderIcon size={14} className="shrink-0" /> : <FileIcon size={12} className="shrink-0" />}
+                        <span className="font-medium truncate max-w-[280px]">{r.name}</span>
+                        <span className="text-mac-textMuted truncate flex-1 text-[11px]" title={r.path}>
+                            {dirOf(r.path, r.name)}
+                        </span>
+                        <span className="text-mac-textMuted text-[11px] shrink-0">
+                            {r.isDir ? '--' : formatSize(r.size)}
+                        </span>
+                    </div>
+                ))}
+                {search.done && search.results.length === 0 && (
+                    <div className="p-6 text-center text-mac-textMuted italic text-[12px]">
+                        No matches under this folder.
+                    </div>
+                )}
+            </div>
+        </div>
+    );
+}
+
+function EditToast({ edit, onSave, onStop }) {
+    return (
+        <div className="fixed bottom-3 left-3 z-50 w-[300px] bg-white/95 backdrop-blur border border-gray-200 rounded-xl shadow-2xl p-3 text-[12px]">
+            <div className="font-semibold text-gray-700 truncate">Editing: {edit.name}</div>
+            <div className="text-gray-400 text-[11px] mt-0.5">
+                {edit.dirty ? 'File changed on disk — push it to the server.' : 'Watching for changes…'}
+            </div>
+            <div className="flex justify-end gap-2 mt-2">
+                <button
+                    onClick={onStop}
+                    className="px-2.5 py-1 rounded border border-gray-300 hover:bg-gray-50 text-[11px]"
+                >
+                    Stop
+                </button>
+                <button
+                    onClick={onSave}
+                    disabled={!edit.dirty || edit.saving}
+                    className="px-2.5 py-1 rounded bg-mac-accent text-white text-[11px] hover:bg-mac-accentHover disabled:opacity-40"
+                >
+                    {edit.saving ? 'Saving…' : 'Save to server'}
+                </button>
             </div>
         </div>
     );

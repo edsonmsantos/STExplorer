@@ -2,9 +2,11 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"path"
@@ -278,16 +280,31 @@ func (s *SFTPSession) ListDir(p string) ([]FileInfo, error) {
 	return result, nil
 }
 
-// progressReader wraps an io.Reader and invokes onTick on every read.
+// StatVFS reports free/total bytes of the filesystem holding p. Requires the
+// statvfs@openssh.com extension; errors on servers without it.
+func (s *SFTPSession) StatVFS(p string) (free, total int64, err error) {
+	vfs, err := s.sftpClient.StatVFS(p)
+	if err != nil {
+		return 0, 0, err
+	}
+	return int64(vfs.Bavail * vfs.Frsize), int64(vfs.Blocks * vfs.Frsize), nil
+}
+
+// progressReader wraps an io.Reader, aborts on context cancellation, and
+// throttles onTick to ~12 emissions/second.
 type progressReader struct {
-	r       io.Reader
-	read    int64
-	total   int64
-	onTick  func(read, total int64)
+	r        io.Reader
+	ctx      context.Context
+	read     int64
+	total    int64
+	onTick   func(read, total int64)
 	lastEmit time.Time
 }
 
 func (p *progressReader) Read(buf []byte) (int, error) {
+	if err := p.ctx.Err(); err != nil {
+		return 0, err
+	}
 	n, err := p.r.Read(buf)
 	if n > 0 {
 		atomic.AddInt64(&p.read, int64(n))
@@ -302,7 +319,26 @@ func (p *progressReader) Read(buf []byte) (int, error) {
 	return n, err
 }
 
-func (s *SFTPSession) DownloadFile(remotePath, localPath string, onProgress func(read, total int64)) error {
+// deltaReader reports raw byte deltas (aggregation is the caller's job) and
+// aborts on context cancellation.
+type deltaReader struct {
+	r       io.Reader
+	ctx     context.Context
+	onDelta func(n int64)
+}
+
+func (d *deltaReader) Read(buf []byte) (int, error) {
+	if err := d.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := d.r.Read(buf)
+	if n > 0 && d.onDelta != nil {
+		d.onDelta(int64(n))
+	}
+	return n, err
+}
+
+func (s *SFTPSession) DownloadFile(remotePath, localPath string, ctx context.Context, onTick func(read, total int64)) error {
 	srcFile, err := s.sftpClient.Open(remotePath)
 	if err != nil {
 		return err
@@ -320,12 +356,113 @@ func (s *SFTPSession) DownloadFile(remotePath, localPath string, onProgress func
 	}
 	defer dstFile.Close()
 
-	reader := &progressReader{r: srcFile, total: info.Size(), onTick: onProgress}
+	reader := &progressReader{r: srcFile, ctx: ctx, total: info.Size(), onTick: onTick}
 	_, err = io.Copy(dstFile, reader)
+	if err == nil {
+		err = ctx.Err()
+	}
 	return err
 }
 
-func (s *SFTPSession) UploadFile(localPath, remotePath string, onProgress func(read, total int64)) error {
+func (s *SFTPSession) UploadFile(localPath, remotePath string, ctx context.Context, onTick func(read, total int64)) error {
+	return s.uploadDelta(localPath, remotePath, ctx, nil, onTick)
+}
+
+func (s *SFTPSession) DownloadDir(remoteDir, localDir string, ctx context.Context, onDelta func(int64)) error {
+	if err := os.MkdirAll(localDir, 0755); err != nil {
+		return err
+	}
+	entries, err := s.sftpClient.ReadDir(remoteDir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rpath := path.Join(remoteDir, e.Name())
+		lpath := filepath.Join(localDir, e.Name())
+		if e.IsDir() {
+			if err := s.DownloadDir(rpath, lpath, ctx, onDelta); err != nil {
+				return err
+			}
+		} else if err := s.downloadDelta(rpath, lpath, ctx, onDelta); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *SFTPSession) UploadDir(localDir, remoteDir string, ctx context.Context, onDelta func(int64)) error {
+	var files []string
+	var total int64
+	err := filepath.WalkDir(localDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if info, ierr := d.Info(); ierr == nil {
+			files = append(files, p)
+			total += info.Size()
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	if err := s.remoteMkdirAll(remoteDir); err != nil {
+		return err
+	}
+	madeDirs := map[string]bool{path.Dir(remoteDir): true}
+	for _, f := range files {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rel, rerr := filepath.Rel(localDir, f)
+		if rerr != nil {
+			return rerr
+		}
+		rpath := path.Join(remoteDir, filepath.ToSlash(rel))
+		dir := path.Dir(rpath)
+		if !madeDirs[dir] {
+			if err := s.remoteMkdirAll(dir); err != nil {
+				return err
+			}
+			madeDirs[dir] = true
+		}
+		if err := s.uploadDelta(f, rpath, ctx, onDelta, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// remoteMkdirAll creates each path segment, tolerating segments that already
+// exist (including races with the remote side).
+func (s *SFTPSession) remoteMkdirAll(p string) error {
+	p = path.Clean(p)
+	if p == "/" || p == "." || p == "" {
+		return nil
+	}
+	built := ""
+	for _, seg := range strings.Split(strings.Trim(p, "/"), "/") {
+		built += "/" + seg
+		if _, err := s.sftpClient.Stat(built); err == nil {
+			continue
+		}
+		if err := s.sftpClient.Mkdir(built); err != nil {
+			if _, serr := s.sftpClient.Stat(built); serr != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (s *SFTPSession) uploadDelta(localPath, remotePath string, ctx context.Context, onDelta func(int64), onTick func(read, total int64)) error {
 	srcFile, err := os.Open(localPath)
 	if err != nil {
 		return err
@@ -343,24 +480,53 @@ func (s *SFTPSession) UploadFile(localPath, remotePath string, onProgress func(r
 	}
 	defer dstFile.Close()
 
-	reader := &progressReader{r: srcFile, total: info.Size(), onTick: onProgress}
+	var reader io.Reader
+	if onDelta != nil {
+		reader = &deltaReader{r: srcFile, ctx: ctx, onDelta: onDelta}
+	} else {
+		reader = &progressReader{r: srcFile, ctx: ctx, total: info.Size(), onTick: onTick}
+	}
 	_, err = io.Copy(dstFile, reader)
+	if err == nil {
+		err = ctx.Err()
+	}
+	return err
+}
+
+func (s *SFTPSession) downloadDelta(remotePath, localPath string, ctx context.Context, onDelta func(int64)) error {
+	srcFile, err := s.sftpClient.Open(remotePath)
+	if err != nil {
+		return err
+	}
+	defer srcFile.Close()
+
+	dstFile, err := os.Create(localPath)
+	if err != nil {
+		return err
+	}
+	defer dstFile.Close()
+
+	reader := &deltaReader{r: srcFile, ctx: ctx, onDelta: onDelta}
+	_, err = io.Copy(dstFile, reader)
+	if err == nil {
+		err = ctx.Err()
+	}
 	return err
 }
 
 // CopyRemote copies a file or directory tree inside the same SFTP server.
-func (s *SFTPSession) CopyRemote(srcPath, dstPath string, onProgress func(read, total int64)) error {
+func (s *SFTPSession) CopyRemote(srcPath, dstPath string, ctx context.Context, onDelta func(int64)) error {
 	info, err := s.sftpClient.Stat(srcPath)
 	if err != nil {
 		return err
 	}
 	if info.IsDir() {
-		return s.copyTree(srcPath, dstPath, onProgress)
+		return s.copyTree(srcPath, dstPath, ctx, onDelta)
 	}
-	return s.copyOneFile(srcPath, dstPath, info.Size(), onProgress)
+	return s.copyOneFile(srcPath, dstPath, ctx, onDelta)
 }
 
-func (s *SFTPSession) copyOneFile(src, dst string, size int64, onProgress func(read, total int64)) error {
+func (s *SFTPSession) copyOneFile(src, dst string, ctx context.Context, onDelta func(int64)) error {
 	srcFile, err := s.sftpClient.Open(src)
 	if err != nil {
 		return err
@@ -373,47 +539,56 @@ func (s *SFTPSession) copyOneFile(src, dst string, size int64, onProgress func(r
 	}
 	defer dstFile.Close()
 
-	reader := &progressReader{r: srcFile, total: size, onTick: onProgress}
+	reader := &deltaReader{r: srcFile, ctx: ctx, onDelta: onDelta}
 	_, err = io.Copy(dstFile, reader)
+	if err == nil {
+		err = ctx.Err()
+	}
 	return err
 }
 
-func (s *SFTPSession) copyTree(src, dst string, onProgress func(read, total int64)) error {
-	if err := s.sftpClient.Mkdir(dst); err != nil {
-		if _, statErr := s.sftpClient.Stat(dst); statErr != nil {
-			return fmt.Errorf("failed to create dir %s: %w", dst, err)
-		}
+func (s *SFTPSession) copyTree(src, dst string, ctx context.Context, onDelta func(int64)) error {
+	if err := s.remoteMkdirAll(dst); err != nil {
+		return err
 	}
 	entries, err := s.sftpClient.ReadDir(src)
 	if err != nil {
 		return err
 	}
 	for _, e := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		childSrc := path.Join(src, e.Name())
 		childDst := path.Join(dst, e.Name())
 		if e.IsDir() {
-			if err := s.copyTree(childSrc, childDst, onProgress); err != nil {
+			if err := s.copyTree(childSrc, childDst, ctx, onDelta); err != nil {
 				return err
 			}
-		} else {
-			if err := s.copyOneFile(childSrc, childDst, e.Size(), onProgress); err != nil {
-				return err
-			}
+		} else if err := s.copyOneFile(childSrc, childDst, ctx, onDelta); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// Delete removes a file or, for directories, the entire tree.
+// Delete removes a file or, for directories, the entire tree. Missing paths
+// are treated as success so retried batch deletes stay idempotent.
 func (s *SFTPSession) Delete(p string) error {
 	info, err := s.sftpClient.Stat(p)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
 		return err
 	}
 	if info.IsDir() {
 		return s.deleteTree(p)
 	}
-	return s.sftpClient.Remove(p)
+	if err := s.sftpClient.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 func (s *SFTPSession) deleteTree(p string) error {
@@ -440,6 +615,12 @@ func (s *SFTPSession) CreateDir(p string) error {
 	return s.sftpClient.Mkdir(p)
 }
 
+// Rename prefers the posix-rename@openssh.com extension so moving onto an
+// existing target works like it does locally; servers without the extension
+// fall back to the spec rename (which refuses to overwrite).
 func (s *SFTPSession) Rename(oldPath, newPath string) error {
+	if err := s.sftpClient.PosixRename(oldPath, newPath); err == nil {
+		return nil
+	}
 	return s.sftpClient.Rename(oldPath, newPath)
 }

@@ -39,15 +39,18 @@ function SortHeader({ label, field, sortBy, sortDir, onChange, align = 'left', w
 
 export default function FileList({
     files,
-    selectedFile,
+    selectedNames,
+    cutNames,
     onSelect,
     onActivate,
     onContextMenu,
-    cutPath,
     sortBy,
     sortDir,
     onSortChange,
 }) {
+    const selSet = new Set(selectedNames || []);
+    const cutSet = new Set(cutNames || []);
+
     return (
         <div className="text-[12px] text-mac-text">
             <div className="sticky top-0 z-10 grid grid-cols-[1fr_180px_100px_140px] bg-mac-chromeAlt border-b border-mac-divider">
@@ -58,12 +61,12 @@ export default function FileList({
             </div>
 
             {files.map((file, idx) => {
-                const selected = selectedFile?.name === file.name;
-                const cut = cutPath && file.name === cutPath;
+                const selected = selSet.has(file.name);
+                const cut = cutSet.has(file.name);
                 return (
                     <div
                         key={file.name}
-                        onClick={(e) => { e.stopPropagation(); onSelect(file); }}
+                        onClick={(e) => { e.stopPropagation(); onSelect(file, e); }}
                         onDoubleClick={() => onActivate(file)}
                         onContextMenu={(e) => onContextMenu(e, file)}
                         className={`grid grid-cols-[1fr_180px_100px_140px] items-center cursor-default ${

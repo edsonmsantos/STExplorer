@@ -19,6 +19,25 @@ type Terminal struct {
 	closed  atomic.Bool
 }
 
+// newSSHSession opens a session channel, reconnecting once if the stored
+// connection died since the last operation.
+func (a *App) newSSHSession(serverID string) (*ssh.Session, error) {
+	sess, err := a.reconnectableSession(serverID)
+	if err != nil {
+		return nil, err
+	}
+	sshSession, err := sess.sshClient.NewSession()
+	if err != nil && isConnectionDead(err) {
+		if fresh, rerr := a.reconnectAfter(serverID, sess); rerr == nil {
+			sshSession, err = fresh.sshClient.NewSession()
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("SSH shell not supported by this server: %w", err)
+	}
+	return sshSession, nil
+}
+
 func (t *Terminal) close() {
 	if t.closed.Swap(true) {
 		return
@@ -40,14 +59,9 @@ func shellQuote(s string) string {
 // `cd`s to dir if set, and starts pumping output back to the frontend as
 // terminal:data events. Returns the terminal ID used to address it later.
 func (a *App) OpenTerminal(serverID, dir string, cols, rows int) (string, error) {
-	sftp, err := a.session(serverID)
+	sshSession, err := a.newSSHSession(serverID)
 	if err != nil {
 		return "", err
-	}
-
-	sshSession, err := sftp.sshClient.NewSession()
-	if err != nil {
-		return "", fmt.Errorf("SSH shell not supported by this server: %w", err)
 	}
 
 	if cols <= 0 {
@@ -183,4 +197,3 @@ func (a *App) closeAllTerminals() {
 		t.close()
 	}
 }
-

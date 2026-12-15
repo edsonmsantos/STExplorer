@@ -4,6 +4,9 @@ import { FolderIcon, FileIcon, ChevronRight } from './Icons';
 export default function FileColumns({
     columns,
     focused,
+    selectionColIdx = -1,
+    selectionNames = [],
+    cut = null,
     onSelect,
     onActivate,
     onItemContextMenu,
@@ -27,6 +30,8 @@ export default function FileColumns({
                         column={col}
                         colIndex={i}
                         focused={focused}
+                        selected={selectionColIdx === i ? new Set(selectionNames) : null}
+                        cut={cut && cut.colIdx === i ? new Set(cut.names) : null}
                         onSelect={onSelect}
                         onActivate={onActivate}
                         onItemContextMenu={onItemContextMenu}
@@ -40,7 +45,7 @@ export default function FileColumns({
     );
 }
 
-function Column({ column, colIndex, focused, onSelect, onActivate, onItemContextMenu, onColumnContextMenu }) {
+function Column({ column, colIndex, focused, selected, cut, onSelect, onActivate, onItemContextMenu, onColumnContextMenu }) {
     const isFocusedCol = focused?.colIdx === colIndex;
 
     return (
@@ -62,13 +67,15 @@ function Column({ column, colIndex, focused, onSelect, onActivate, onItemContext
             ) : (
                 column.files.map((file) => {
                     const isFocused = isFocusedCol && focused?.name === file.name;
-                    const isTrail = !isFocused && column.expandedName === file.name;
+                    const isSelected = selected ? selected.has(file.name) : false;
+                    const isTrail = !isFocused && !isSelected && column.expandedName === file.name;
+                    const isCut = cut ? cut.has(file.name) : false;
                     return (
                         <div
                             key={file.name}
                             onClick={(e) => {
                                 e.stopPropagation();
-                                onSelect(colIndex, file);
+                                onSelect(colIndex, file, e);
                             }}
                             onDoubleClick={() => onActivate(colIndex, file)}
                             onContextMenu={(e) => {
@@ -77,12 +84,12 @@ function Column({ column, colIndex, focused, onSelect, onActivate, onItemContext
                                 onItemContextMenu(e, colIndex, file);
                             }}
                             className={`flex items-center gap-1.5 mx-1 px-1.5 py-[3px] rounded cursor-default text-[12px] ${
-                                isFocused
+                                isSelected || isFocused
                                     ? 'bg-mac-selection text-white'
                                     : isTrail
                                         ? 'bg-mac-selectionInactive text-mac-text'
                                         : 'hover:bg-mac-hover text-mac-text'
-                            }`}
+                            } ${isCut ? 'opacity-50' : ''}`}
                         >
                             {file.isDir ? <FolderIcon size={14} /> : <FileIcon size={12} />}
                             <span className="truncate flex-1">{file.name}</span>

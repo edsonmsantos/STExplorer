@@ -22,15 +22,28 @@ Built with [Wails](https://wails.io) (Go backend, React frontend). Compiles to a
 
 **File browsing**
 - Three view modes: **Icons**, **List**, and **Columns** (Finder-style Miller columns with drill-down).
-- Sortable columns, instant filtering, breadcrumb navigation with clickable segments.
+- Sortable columns, instant filtering of the current folder, breadcrumb navigation with clickable segments.
+- **Recursive search** — press `Enter` in the search box to stream matches from the whole tree under the current folder (cancelable, up to 500 results; click one to jump to it).
+- Multi-select with `Ctrl`/`Shift`-click and `Ctrl+A`; delete, download, cut and copy operate on the whole selection.
+- Toggle hidden (dot) files from the toolbar; free space on the server's filesystem shows in the status bar (where the server supports it).
+- Full keyboard navigation: arrow keys move within and across columns, `Enter` opens, `Backspace` goes back.
 - Per-column loading indicators so navigation never feels frozen.
 - Folder operations: create, rename, delete (recursive), move, copy (including directory trees).
 
 **Transfers**
-- Drag-and-drop files from Windows Explorer straight into the current directory.
+- Drag-and-drop files *and folders* from Windows Explorer straight into the current directory (dropped folders upload recursively).
+- Upload a folder from the context menu; download any selection — files or folders, recursively — into one local directory.
 - Paste from system clipboard: `Ctrl+C` on a file in Windows Explorer → `Ctrl+V` in the app uploads it.
 - Internal cut/copy/paste with server-side SFTP copy (no round-trip through your machine).
-- Live transfer panel with progress bars for every upload/download/copy.
+- Live transfer panel with progress bars, a 3-transfer concurrency queue and a **cancel button for every transfer**. Folder transfers report aggregated progress for the whole tree.
+- Move/rename uses the SFTP `posix-rename` extension when the server has it, so moving onto an existing name works like locally.
+
+**Remote editing**
+- Context menu → **Edit** on any file: it downloads to a private temp copy, opens in your default editor, and watches for saves. When you save, a toast offers to push the change back to the server.
+
+**Connection resilience**
+- SSH keepalive probes keep idle connections alive through NAT/firewall timeouts.
+- If the connection drops, the next operation reconnects automatically and retries once — no "click the server again". The terminal does the same when you open a new shell.
 
 **SSH terminal**
 - Click the terminal icon in the status bar to open an SSH shell rooted at your current directory.
@@ -113,13 +126,17 @@ wails dev
 
 | Action | Shortcut |
 |---|---|
-| Back / collapse column | `Backspace` |
-| Open file / enter folder | `Enter` (or double-click) |
+| Back / collapse column | `Backspace` (or `←` in columns view) |
+| Open file / enter folder | `Enter` (or double-click, or `→` in columns view) |
+| Move selection | `↑` / `↓` |
+| Select all (current folder) | `Ctrl+A` |
 | Rename | `F2` |
 | Delete | `Del` |
 | Copy | `Ctrl+C` |
 | Cut | `Ctrl+X` |
 | Paste (internal or system clipboard) | `Ctrl+V` |
+| Recursive search | `Enter` in the search box |
+| Close search / clear selection | `Esc` |
 
 ## Security
 
@@ -137,12 +154,16 @@ This project is a technical laboratory for exploring native integrations with Wa
 ### Known Technical Debt
 - **Config Storage:** Currently uses `servers.json` in the working directory. Planned migration to `os.UserConfigDir()` for better OS compliance.
 - **Cross-Platform Secrets:** Secure persistence is fully native on Windows (DPAPI). Support for macOS Keychain and Linux Secret Service is on the roadmap.
-- **Error Granularity:** Operations like recursive delete and tree copy currently use simplified error handling. Improving partial failure reporting is a priority.
+- **Error Granularity:** Batch deletes aggregate per-path failures and retried operations stay idempotent; recursive *copy* still stops at the first error. Improving partial failure reporting for tree copy remains a priority.
 
 ### Roadmap
+- [x] Transfer queue with cancellation.
+- [x] Auto-reconnect + SSH keepalive.
+- [x] Recursive folder upload/download.
+- [x] Remote file editing.
+- [x] Recursive server search.
 - [ ] Support for Jump Hosts / SSH Tunneling.
 - [ ] Integration with macOS Keychain.
-- [ ] Background sync/queue for large transfers.
 - [ ] Folder bookmarks/favorites.
 
 ## Platform support
